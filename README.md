@@ -5,7 +5,9 @@
 [![Ollama](https://img.shields.io/badge/Ollama-Local_LLM-5B5BD6)](https://ollama.com)
 [![License](https://img.shields.io/badge/license-MIT-brightgreen)](LICENSE)
 
-**Local RAG (Retrieval-Augmented Generation)** — 100% offline, no cloud API keys needed. Upload PDF/DOCX/TXT, ask questions, get AI answers with source citations.
+**Local RAG (Retrieval-Augmented Generation)** — 100% offline, no cloud API keys needed.
+
+![Dashboard](screenshots/dashboard.jpg) Upload PDF/DOCX/TXT, ask questions, get AI answers with source citations.
 
 ## Architecture
 
