@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+python-multipart
+chromadb
+ollama
+pydantic
+pydantic-settings
+python-dotenv
+python-docx
+PyMuPDF
+pillow
+httpx
