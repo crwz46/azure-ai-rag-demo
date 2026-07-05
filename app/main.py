@@ -19,6 +19,8 @@ from app.models import (
     QueryResponse,
     SessionResponse,
 )
+import ollama
+
 from app.rag import DocumentProcessor, RAGEngine
 
 rag = RAGEngine()
@@ -58,7 +60,7 @@ async def ingest_document(file: UploadFile = File(...)):
         tmp_path = tmp.name
 
     try:
-        result = rag.ingest(tmp_path)
+        result = rag.ingest(tmp_path, original_filename=file.filename)
         return DocumentResponse(**result)
     except Exception as e:
         raise HTTPException(500, f"Ingestion failed: {str(e)}")
@@ -129,7 +131,8 @@ async def chat_stream(req: ChatRequest):
     async def generate():
         try:
             query_emb = rag._get_embedding(req.message)
-            results = rag.store.search(query_emb, req.top_k)
+            results = rag.store.search(query_emb, top_k=req.top_k * 3, include_embeddings=True)
+            results = rag._mmr_rerank(query_emb, results, req.top_k)
 
             context = "\n\n".join(
                 f"[Source: {r['filename']}]" + (f" [Page {r['page']}]" if r.get("page") else "")
@@ -137,11 +140,13 @@ async def chat_stream(req: ChatRequest):
                 for r in results
             )
 
-            # Send sources first
-            sources_data = [{"filename": r["filename"], "score": round(r["score"], 3)} for r in results]
+            sources_data = []
+            for r in results:
+                r.pop("embedding", None)
+                sources_data.append({"filename": r["filename"], "score": round(r["score"], 3)})
             yield f"data: {json.dumps({'type': 'sources', 'sources': sources_data})}\n\n"
 
-            system = f"You are an AI assistant. Use this context to answer:\n{context}"
+            system = f"You are an AI assistant. Use this context to answer:\n{context}\n\nIMPORTANT: Answer in the SAME LANGUAGE as the user's message."
             messages = [{"role": "system", "content": system}]
             for h in history_dicts[-10:]:
                 messages.append({"role": h["role"], "content": h["content"]})
@@ -254,6 +259,46 @@ async def root():
     .doc-item .del-btn:hover { color: var(--red); background: rgba(248,81,73,.15); }
     .doc-item.active { border-color: var(--blue); background: rgba(88,166,255,.08); }
     .empty-state { text-align: center; padding: 32px 0; color: var(--muted); font-size: 13px; }
+
+    /* Modal */
+    .modal-overlay {
+      position: fixed; inset: 0; background: rgba(0,0,0,.7); z-index: 1000;
+      display: none; align-items: center; justify-content: center;
+      backdrop-filter: blur(4px);
+    }
+    .modal-overlay.open { display: flex; }
+    .modal {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      width: 700px; max-width: 90vw; max-height: 80vh; display: flex;
+      flex-direction: column; box-shadow: 0 20px 60px rgba(0,0,0,.5);
+    }
+    .modal-header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 16px 20px; border-bottom: 1px solid var(--border);
+    }
+    .modal-header h3 { font-size: 15px; font-weight: 600; }
+    .modal-header .close-btn {
+      background: none; border: none; color: var(--muted); font-size: 20px;
+      cursor: pointer; padding: 4px 8px; border-radius: 4px; line-height: 1;
+    }
+    .modal-header .close-btn:hover { color: var(--text); background: var(--surface2); }
+    .modal-body { overflow-y: auto; padding: 16px 20px; }
+    .modal-body .chunk-card {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 14px; margin-bottom: 10px;
+    }
+    .modal-body .chunk-card .chunk-label {
+      font-size: 11px; text-transform: uppercase; letter-spacing: .6px;
+      color: var(--blue); margin-bottom: 6px;
+    }
+    .modal-body .chunk-card .chunk-content {
+      font-size: 13px; line-height: 1.6; color: var(--text);
+      white-space: pre-wrap; max-height: 180px; overflow-y: auto;
+    }
+    .modal-footer {
+      padding: 12px 20px; border-top: 1px solid var(--border);
+      font-size: 12px; color: var(--muted); text-align: right;
+    }
 
     /* Main chat */
     .chat-header {
@@ -425,6 +470,19 @@ async def root():
 
 <div class="toast" id="toast"></div>
 
+<div class="modal-overlay" id="modalOverlay">
+  <div class="modal">
+    <div class="modal-header">
+      <h3 id="modalTitle">Document Chunks</h3>
+      <button class="close-btn" onclick="closeModal()">&times;</button>
+    </div>
+    <div class="modal-body" id="modalBody">
+      <div style="text-align:center;padding:40px;color:var(--muted);">Loading...</div>
+    </div>
+    <div class="modal-footer" id="modalFooter"></div>
+  </div>
+</div>
+
 <script>
 const dropZone = document.getElementById('dropZone');
 const fileInput = document.getElementById('fileInput');
@@ -493,7 +551,7 @@ async function refreshDocList() {
     data.documents.forEach(doc => {
       const item = document.createElement('div');
       item.className = 'doc-item';
-      item.innerHTML = '<div style="flex:1"><div class="name">' + doc.filename + '</div><div class="meta">' + doc.chunks + ' chunks · ' + doc.size_kb + ' KB</div></div><button class="del-btn" onclick="deleteDoc(\'' + doc.id + '\', this)" title="Delete">×</button>';
+      item.innerHTML = '<div style="flex:1;cursor:pointer" onclick="previewDoc(\'' + doc.id + '\', \'' + doc.filename.replace(/'/g, "\\'") + '\')"><div class="name">' + doc.filename + '</div><div class="meta">' + doc.chunks + ' chunks · ' + doc.size_kb + ' KB</div></div><button class="del-btn" onclick="event.stopPropagation();deleteDoc(\'' + doc.id + '\', this)" title="Delete">×</button>';
       docList.appendChild(item);
     });
   } catch(e) { /* ignore */ }
@@ -615,6 +673,46 @@ function clearChat() {
   sessionHistory = [];
   addDocMessage('Chat cleared. Ask me anything about your documents.');
 }
+
+// Document preview modal
+async function previewDoc(docId, filename) {
+  document.getElementById('modalTitle').textContent = filename;
+  document.getElementById('modalBody').innerHTML = '<div style="text-align:center;padding:40px;color:var(--muted)">Loading chunks...</div>';
+  document.getElementById('modalOverlay').classList.add('open');
+  try {
+    const res = await fetch('/documents/' + docId + '/chunks');
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail);
+    let html = '';
+    data.chunks.forEach((chunk, i) => {
+      html += '<div class="chunk-card">' +
+        '<div class="chunk-label">Chunk ' + (i + 1) + ' of ' + data.total_chunks + '</div>' +
+        '<div class="chunk-content">' + escapeHtml(chunk.content) + '</div>' +
+        '</div>';
+    });
+    document.getElementById('modalBody').innerHTML = html;
+    document.getElementById('modalFooter').textContent = data.total_chunks + ' chunks total';
+  } catch(e) {
+    document.getElementById('modalBody').innerHTML = '<div style="text-align:center;padding:40px;color:var(--red)">Error: ' + e.message + '</div>';
+  }
+}
+
+function closeModal() {
+  document.getElementById('modalOverlay').classList.remove('open');
+}
+
+function escapeHtml(text) {
+  const d = document.createElement('div');
+  d.textContent = text;
+  return d.innerHTML;
+}
+
+// Close modal on overlay click
+document.getElementById('modalOverlay').addEventListener('click', function(e) {
+  if (e.target === this) closeModal();
+});
+// Close on Escape
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
 function showToast(msg, type) {
   const t = document.getElementById('toast');

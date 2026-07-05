@@ -42,7 +42,7 @@ class DeleteResponse(BaseModel):
 class ChunkInfo(BaseModel):
     id: str
     content: str
-    score: float
+    score: Optional[float] = None
 
 
 class ChunksResponse(BaseModel):

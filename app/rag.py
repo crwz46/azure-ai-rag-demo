@@ -54,15 +54,33 @@ class DocumentProcessor:
     def chunk_text(text: str, chunk_size: Optional[int] = None, overlap: Optional[int] = None) -> list[str]:
         cs = chunk_size or settings.chunk_size
         ov = overlap or settings.chunk_overlap
-        words = text.split()
+        paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
+        if not paragraphs:
+            return []
         chunks = []
-        start = 0
-        while start < len(words):
-            end = min(start + cs, len(words))
-            chunks.append(" ".join(words[start:end]))
-            start += cs - ov
-            if start >= len(words):
-                break
+        current_chunk = []
+        current_len = 0
+        for para in paragraphs:
+            para_words = len(para.split())
+            if current_len + para_words <= cs:
+                current_chunk.append(para)
+                current_len += para_words
+            else:
+                if current_chunk:
+                    chunks.append("\n\n".join(current_chunk))
+                overlap_texts = []
+                overlap_len = 0
+                for p in reversed(current_chunk):
+                    pw = len(p.split())
+                    if overlap_len + pw <= ov:
+                        overlap_texts.insert(0, p)
+                        overlap_len += pw
+                    else:
+                        break
+                current_chunk = overlap_texts + [para]
+                current_len = overlap_len + para_words
+        if current_chunk:
+            chunks.append("\n\n".join(current_chunk))
         return chunks
 
 
@@ -89,26 +107,32 @@ class VectorStore:
             } for d in documents],
         )
 
-    def search(self, query_embedding: list[float], top_k: int = 5, doc_filter: Optional[str] = None) -> list[dict]:
+    def search(self, query_embedding: list[float], top_k: int = 5, doc_filter: Optional[str] = None, include_embeddings: bool = False) -> list[dict]:
         where = {"filename": doc_filter} if doc_filter else None
+        include = ["documents", "metadatas", "distances"]
+        if include_embeddings:
+            include.append("embeddings")
         results = self.collection.query(
             query_embeddings=[query_embedding],
             n_results=top_k,
             where=where,
-            include=["documents", "metadatas", "distances"],
+            include=include,
         )
         output = []
         if results["documents"] and results["documents"][0]:
             for i, doc in enumerate(results["documents"][0]):
                 meta = results["metadatas"][0][i] if results["metadatas"] else {}
-                output.append({
+                item = {
                     "content": doc,
                     "filename": meta.get("filename", ""),
                     "doc_id": meta.get("doc_id", ""),
                     "page": meta.get("page"),
                     "chunk_id": meta.get("chunk_id"),
                     "score": 1 - results["distances"][0][i] if results["distances"] else 0,
-                })
+                }
+                if include_embeddings and isinstance(results.get("embeddings"), list) and len(results["embeddings"]) > 0 and results["embeddings"][0] is not None:
+                    item["embedding"] = results["embeddings"][0][i]
+                output.append(item)
         return output
 
     def get_chunks(self, doc_id: str) -> list[dict]:
@@ -198,10 +222,10 @@ class RAGEngine:
     def _get_embeddings_batch(self, texts: list[str]) -> list[list[float]]:
         return [self._get_embedding(t) for t in texts]
 
-    def ingest(self, file_path: str) -> dict:
+    def ingest(self, file_path: str, original_filename: Optional[str] = None) -> dict:
         text, pages, size_bytes = DocumentProcessor.extract_text(file_path)
         chunks = DocumentProcessor.chunk_text(text)
-        filename = os.path.basename(file_path)
+        filename = original_filename or os.path.basename(file_path)
         doc_id = str(uuid.uuid4())
 
         documents = [
@@ -250,9 +274,44 @@ class RAGEngine:
             "chunks": chunks,
         }
 
+    @staticmethod
+    def _mmr_rerank(query_emb: list[float], candidates: list[dict], top_k: int, lambda_param: float = 0.7) -> list[dict]:
+        if len(candidates) <= top_k:
+            return candidates
+        import math
+        q = [float(x) for x in query_emb]
+        cand_embs = [[float(x) for x in c["embedding"]] for c in candidates]
+        def cosine_sim(a, b):
+            dot = sum(ai * bi for ai, bi in zip(a, b))
+            na = math.sqrt(sum(ai * ai for ai in a))
+            nb = math.sqrt(sum(bi * bi for bi in b))
+            return dot / (na * nb + 1e-10)
+        selected_indices = []
+        remaining = list(range(len(candidates)))
+        while len(selected_indices) < top_k and remaining:
+            best_idx = -1
+            best_score = -1e9
+            for i in remaining:
+                rel = cosine_sim(q, cand_embs[i])
+                if selected_indices:
+                    div = max(cosine_sim(cand_embs[i], cand_embs[j]) for j in selected_indices)
+                else:
+                    div = 0
+                mmr = lambda_param * rel - (1 - lambda_param) * div
+                if mmr > best_score:
+                    best_score = mmr
+                    best_idx = i
+            if best_idx >= 0:
+                selected_indices.append(best_idx)
+                remaining.remove(best_idx)
+        return [candidates[i] for i in selected_indices]
+
     def query(self, question: str, top_k: int = 5) -> tuple[str, list[dict], int]:
         query_emb = self._get_embedding(question)
-        results = self.store.search(query_emb, top_k)
+        results = self.store.search(query_emb, top_k=top_k * 3, include_embeddings=True)
+        results = self._mmr_rerank(query_emb, results, top_k)
+        for r in results:
+            r.pop("embedding", None)
 
         context = "\n\n".join(
             f"[Source: {r['filename']}]" + (f" [Page {r['page']}]" if r.get("page") else "")
@@ -263,6 +322,8 @@ class RAGEngine:
         prompt = f"""You are an AI assistant. Answer the question based strictly on the context below.
 If the context doesn't have enough info, say so.
 Cite source filenames.
+
+IMPORTANT: Answer in the SAME LANGUAGE as the question.
 
 Context:
 {context}
@@ -284,7 +345,10 @@ Answer:"""
 
     def chat(self, message: str, history: list[dict], top_k: int = 5) -> tuple[str, list[dict]]:
         query_emb = self._get_embedding(message)
-        results = self.store.search(query_emb, top_k)
+        results = self.store.search(query_emb, top_k=top_k * 3, include_embeddings=True)
+        results = self._mmr_rerank(query_emb, results, top_k)
+        for r in results:
+            r.pop("embedding", None)
 
         context = "\n\n".join(
             f"[Source: {r['filename']}]" + (f" [Page {r['page']}]" if r.get("page") else "")
@@ -292,7 +356,7 @@ Answer:"""
             for r in results
         )
 
-        system = f"You are an AI assistant. Use this context to answer:\n{context}"
+        system = f"You are an AI assistant. Use this context to answer:\n{context}\n\nIMPORTANT: Answer in the SAME LANGUAGE as the user's message."
         messages = [{"role": "system", "content": system}]
         for h in history[-10:]:
             messages.append({"role": h["role"], "content": h["content"]})
