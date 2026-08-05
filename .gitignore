@@ -8,3 +8,6 @@ chromadb/
 venv/
 *.db
 .DS_Store
+frontend/dist/
+frontend/node_modules/
+.pytest_cache/
