@@ -3,6 +3,7 @@ name: Deploy to AWS ECS
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 env:
   AWS_REGION: ap-southeast-1
@@ -26,6 +27,22 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Check required secrets
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          OLLAMA_HOST: ${{ secrets.OLLAMA_HOST }}
+          EFS_ID: ${{ secrets.EFS_ID }}
+        run: |
+          missing=""
+          for v in AWS_ROLE_ARN AWS_ACCOUNT_ID OLLAMA_HOST EFS_ID; do
+            if [ -z "${!v}" ]; then missing="$missing $v"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing GitHub secrets:$missing. Run .aws/bootstrap.ps1 to set them (see .aws/README.md)."
+            exit 1
+          fi
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4

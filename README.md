@@ -48,7 +48,7 @@ In production the Vite build (`frontend/dist`) is served directly by FastAPI via
 │   │   ├── components/   # Sidebar, Chat, UploadZone, ChunksModal, ...
 │   │   └── App.tsx
 │   └── vite.config.ts    # dev proxy → http://localhost:8000
-├── .aws/                 # ECS task definition (Fargate)
+├── .aws/                 # AWS IaC + scripts (CloudFormation, ECS task def, bootstrap/destroy)
 ├── .github/workflows/    # CI/CD: ECR + ECS deploy on push to main
 ├── tests/                # API tests
 ├── Dockerfile            # multi-stage: builds React, packages Python
@@ -115,34 +115,40 @@ docker-compose up --build
 
 ## Deploy to AWS (ECS Fargate + ECR)
 
-The repo ships with a production-grade CI/CD pipeline. Push to `main` → GitHub Actions builds the image → pushes to ECR → deploys to ECS.
+The repo ships with production-grade IaC and CI/CD. One command provisions the whole stack
+(VPC, ALB, ECS, ECR, EFS, CloudWatch, GitHub OIDC role) and wires up GitHub Actions secrets.
+After that, push to `main` → GitHub Actions builds the image → pushes to ECR → deploys to ECS.
 
-### Prerequisites (one-time setup)
+### One-time setup
 
-1. **ECR repository** (name: `rag-studio`)
-2. **ECS cluster** (name: `rag-studio`, Fargate launch type)
-3. **ECS service** (name: `rag-studio`) using the rendered task definition + an Application Load Balancer on port 8000
-4. **EFS filesystem** for persistent ChromaDB data (so documents survive task restarts)
-5. **IAM OIDC provider** in AWS for GitHub Actions + a role with ECR/ECS/EFS permissions
-6. **CloudWatch log group** `/ecs/rag-studio`
-7. **Ollama reachable** from the API container — either a GPU-backed EC2 instance/ECS service running Ollama, or point `OLLAMA_HOST` at an external endpoint
+```powershell
+# 1. Install AWS CLI and log in (aws configure / sso): https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html
+# 2. Login to GitHub (gh auth login) if you have not yet.
+# 3. From the repo root:
+powershell -ExecutionPolicy Bypass -File .aws/bootstrap.ps1 -Region ap-southeast-1
+```
 
-### GitHub secrets
+The script creates the stack (~5–8 min), then sets 4 repo secrets:
 
 | Secret | Value |
 |--------|-------|
 | `AWS_ROLE_ARN` | ARN of the OIDC deploy role |
 | `AWS_ACCOUNT_ID` | Your AWS account ID |
 | `OLLAMA_HOST` | IP/DNS of the Ollama server reachable from ECS |
-| `EFS_ID` | EFS filesystem ID (e.g. `fs-12345678`) |
+| `EFS_ID` | EFS filesystem ID (persistent ChromaDB data) |
 
-Then update the placeholders in `.aws/task-definition.json` (`ACCOUNT_ID`, `AWS_REGION_PLACEHOLDER`) or let the workflow sed them.
+> **OLLAMA_HOST is required** — the API container needs a reachable Ollama instance
+> (LLM + embeddings). Use a GPU EC2 instance (`g4dn.xlarge`), a separate ECS service,
+> or an external host. ECS tasks reach it via `http://OLLAMA_HOST:11434`.
 
-### One-time infrastructure notes
+### After setup
 
-- The ALB target group must use port `8000` with a health check on `/health`.
-- ECS tasks need `awsvpc` networking, a public subnet + security group allowing port 8000 from the ALB.
-- For GPU-accelerated Ollama on AWS, use a `g4dn.xlarge` EC2 instance or an ECS task with GPU resources.
+1. Push to `main` (or run the workflow manually) → first deploy takes a few minutes.
+2. Open the ALB URL printed by the script, or `http://<alb-dns>/health` for the health check.
+3. Upgrade infra later: `aws cloudformation deploy` again with the same stack name — it is
+   idempotent and updates only changed resources.
+
+Full guide, architecture diagram, costs, troubleshooting and teardown: **`.aws/README.md`**.
 
 ## Why Local RAG (Ollama + ChromaDB)?
 
